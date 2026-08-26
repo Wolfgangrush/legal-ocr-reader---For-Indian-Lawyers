@@ -32,6 +32,12 @@ final class DocumentModel: ObservableObject {
     @Published var ocrPages: [String] = []
     @Published var showOCRSidebar = false
 
+    // v0.4: per-line OCR bounding boxes, one array per page, index-aligned
+    // with `ocrPages`. Used by Save with OCR to embed an invisible (Tr=3)
+    // text layer in the saved PDF via SearchablePDFBuilder, so Spotlight /
+    // Preview's cmd+F can find OCR'd content inside the saved file.
+    @Published var ocrBoxes: [[RecognizedText]] = []
+
     @Published var selectedLanguage: OCRLanguage = .english
 
     var fileName: String? { fileURL?.lastPathComponent }
@@ -59,6 +65,7 @@ final class DocumentModel: ObservableObject {
         self.document = pdf
         self.fileURL = url
         self.ocrPages = []
+        self.ocrBoxes = []
         self.showOCRSidebar = false
         dismissBanner()
     }
@@ -68,6 +75,7 @@ final class DocumentModel: ObservableObject {
         self.document = nil
         self.fileURL = nil
         self.ocrPages = []
+        self.ocrBoxes = []
         self.showOCRSidebar = false
         self.ocrProgressText = ""
         dismissBanner()
@@ -83,6 +91,9 @@ final class DocumentModel: ObservableObject {
 
         let total = pdf.pageCount
         ocrPages = Array(repeating: "", count: total)
+        // v0.4: also stage the boxes array so the [page-1] index is always valid
+        // when the pageBoxes callback lands.
+        ocrBoxes = Array(repeating: [], count: total)
 
         let engine: OCREngine = selectedLanguage.usesVision
             ? VisionOCREngine()
@@ -102,6 +113,14 @@ final class DocumentModel: ObservableObject {
                             self.ocrPages[page - 1] = text
                         }
                     }
+                },
+                pageBoxes: { [weak self] page, boxes in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        if page - 1 < self.ocrBoxes.count {
+                            self.ocrBoxes[page - 1] = boxes
+                        }
+                    }
                 }
             )
             self.showOCRSidebar = true
@@ -119,12 +138,18 @@ final class DocumentModel: ObservableObject {
     }
 
     /// v0.3.1: save the OCR'd document without compression.
-    /// Writes the PDF unchanged (preserves layout + quality) plus a paired
-    /// `.txt` sidecar containing the recognised text page-by-page. Use this
-    /// when you want a searchable record without the rasterisation cost of
-    /// Save Reduced.
+    /// Writes the PDF plus a paired `.txt` sidecar containing the recognised
+    /// text page-by-page.
+    ///
+    /// v0.4 change: if per-line boxes are available, the saved PDF embeds the
+    /// OCR'd text as an invisible (Tr=3) layer via `SearchablePDFBuilder` so
+    /// Spotlight / Preview's cmd+F / `pdftotext` can find OCR'd content
+    /// inside the saved file. If boxes are missing (legacy data, OCR not run
+    /// after a re-open, etc.) we fall back to the v0.3.1 behaviour: a clean
+    /// copy of the source PDF plus the .txt sidecar. Either way the sidecar
+    /// is written.
     func saveWithOCR() {
-        guard let pdf = document, let src = fileURL else { return }
+        guard document != nil, let src = fileURL else { return }
         if isSavingWithOCR { return }
         if ocrPages.isEmpty {
             showBanner("Run OCR first, then use Save with OCR.", level: .info)
@@ -135,47 +160,83 @@ final class DocumentModel: ObservableObject {
         panel.nameFieldStringValue = src.deletingPathExtension().lastPathComponent + "-ocr.pdf"
         panel.directoryURL = src.deletingLastPathComponent()
         panel.prompt = "Save with OCR"
-        panel.message = "Saves the PDF uncompressed plus a .txt sidecar with the OCR text."
+        panel.message = "Saves the PDF with an invisible OCR text layer (searchable in Spotlight / Preview) plus a .txt sidecar with the OCR text."
         let textSnapshot = ocrAllText
+        let boxesSnapshot = ocrBoxes
         panel.begin { [weak self] resp in
             guard resp == .OK, let outURL = panel.url else { return }
             Task { @MainActor [weak self] in
-                await self?.performSaveWithOCR(pdf: pdf, outputURL: outURL, ocrText: textSnapshot)
+                await self?.performSaveWithOCR(outputURL: outURL, ocrText: textSnapshot, ocrBoxes: boxesSnapshot, sourceURL: src)
             }
         }
     }
 
-    private func performSaveWithOCR(pdf: PDFDocument, outputURL: URL, ocrText: String) async {
+    private func performSaveWithOCR(outputURL: URL, ocrText: String, ocrBoxes: [[RecognizedText]], sourceURL: URL) async {
         isSavingWithOCR = true
         showBanner("Saving \(outputURL.lastPathComponent)…", level: .info, autoDismiss: false)
         await Task.yield()
         defer { isSavingWithOCR = false }
 
         do {
-            // Clean copy via dataRepresentation — no rasterisation, layout
-            // preserved bit-for-bit (within PDFKit's serialiser).
-            guard let pdfData = pdf.dataRepresentation() else {
-                throw OCRError.engineFailure("Could not serialise PDF")
-            }
-            if FileManager.default.fileExists(atPath: outputURL.path) {
-                try? FileManager.default.removeItem(at: outputURL)
-            }
-            try pdfData.write(to: outputURL)
+            // Off-actor serialise + re-open from disk: the live view mutates the
+            // PDFDocument on main, so the task never touches it (captures only Sendable URLs).
+            // v0.4: if boxes are available we use SearchablePDFBuilder to embed
+            // an invisible (Tr=3) text layer; otherwise we fall back to a clean
+            // copy of the source (preserves v0.3.1 behaviour for legacy data).
+            let pdfByteCount: Int = try await Task.detached(priority: .utility) { [outputURL, ocrText, ocrBoxes, sourceURL] in
+                if FileManager.default.fileExists(atPath: outputURL.path) {
+                    try? FileManager.default.removeItem(at: outputURL)
+                }
 
-            // Paired sidecar — same basename, .txt extension, in the same folder.
-            let txtURL = outputURL.deletingPathExtension().appendingPathExtension("txt")
-            if FileManager.default.fileExists(atPath: txtURL.path) {
-                try? FileManager.default.removeItem(at: txtURL)
-            }
-            try ocrText.write(to: txtURL, atomically: true, encoding: .utf8)
+                let hasBoxes = !ocrBoxes.isEmpty && ocrBoxes.contains(where: { !$0.isEmpty })
+
+                if hasBoxes {
+                    // Build a searchable PDF: copies page content, overlays
+                    // invisible OCR text. Falls back to a clean copy if the
+                    // builder can't open the source (e.g. encrypted).
+                    do {
+                        try SearchablePDFBuilder.build(
+                            sourceURL: sourceURL,
+                            pageBoxes: ocrBoxes,
+                            outputURL: outputURL
+                        )
+                    } catch {
+                        guard let freshDoc = PDFDocument(url: sourceURL),
+                              let pdfData = freshDoc.dataRepresentation() else {
+                            throw OCRError.engineFailure("Searchable build failed: \(error.localizedDescription)")
+                        }
+                        try pdfData.write(to: outputURL)
+                    }
+                } else {
+                    guard let freshDoc = PDFDocument(url: sourceURL) else {
+                        throw OCRError.engineFailure("Could not re-open source PDF")
+                    }
+                    guard let pdfData = freshDoc.dataRepresentation() else {
+                        throw OCRError.engineFailure("Could not serialise PDF")
+                    }
+                    try pdfData.write(to: outputURL)
+                }
+
+                // Paired sidecar — same basename, .txt extension, in the same folder.
+                let txtURL = outputURL.deletingPathExtension().appendingPathExtension("txt")
+                if FileManager.default.fileExists(atPath: txtURL.path) {
+                    try? FileManager.default.removeItem(at: txtURL)
+                }
+                try ocrText.write(to: txtURL, atomically: true, encoding: .utf8)
+
+                let attrs = try FileManager.default.attributesOfItem(atPath: outputURL.path)
+                let size = (attrs[.size] as? Int64) ?? 0
+                return Int(size)
+            }.value
 
             let bcf = ByteCountFormatter()
             bcf.allowedUnits = [.useMB, .useKB]
             bcf.countStyle = .file
-            let pdfSize = bcf.string(fromByteCount: Int64(pdfData.count))
+            let pdfSize = bcf.string(fromByteCount: Int64(pdfByteCount))
             let txtSize = bcf.string(fromByteCount: Int64(ocrText.utf8.count))
+            let txtName = outputURL.deletingPathExtension().appendingPathExtension("txt").lastPathComponent
             showBanner(
-                "Saved \(outputURL.lastPathComponent) (\(pdfSize)) + \(txtURL.lastPathComponent) (\(txtSize))",
+                "Saved \(outputURL.lastPathComponent) (\(pdfSize)) + \(txtName) (\(txtSize))",
                 level: .success
             )
         } catch {
@@ -184,7 +245,7 @@ final class DocumentModel: ObservableObject {
     }
 
     func saveReduced() {
-        guard let pdf = document, let src = fileURL else { return }
+        guard document != nil, let src = fileURL else { return }
         if isSavingReduced { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
@@ -195,20 +256,26 @@ final class DocumentModel: ObservableObject {
         panel.begin { [weak self] resp in
             guard resp == .OK, let outURL = panel.url else { return }
             Task { @MainActor [weak self] in
-                await self?.performSaveReduced(pdf: pdf, sourceURL: src, outputURL: outURL)
+                await self?.performSaveReduced(sourceURL: src, outputURL: outURL)
             }
         }
     }
 
-    private func performSaveReduced(pdf: PDFDocument, sourceURL: URL, outputURL: URL) async {
+    private func performSaveReduced(sourceURL: URL, outputURL: URL) async {
         isSavingReduced = true
         showBanner("Compressing \(sourceURL.lastPathComponent)…", level: .info, autoDismiss: false)
-        // Yield so the spinner/banner render before PDFKit blocks the main thread.
         await Task.yield()
         defer { isSavingReduced = false }
 
         do {
-            let result = try PDFReducer.shared.reduce(pdf: pdf, sourceURL: sourceURL, outputURL: outputURL)
+            // Off-actor + re-open from disk (not the live view's document → no race);
+            // memory bounded per-page inside PDFReducer via autoreleasepool.
+            let result = try await Task.detached(priority: .utility) { [sourceURL, outputURL] in
+                guard let freshDoc = PDFDocument(url: sourceURL) else {
+                    throw OCRError.engineFailure("Could not re-open source PDF")
+                }
+                return try PDFReducer.shared.reduce(pdf: freshDoc, sourceURL: sourceURL, outputURL: outputURL)
+            }.value
             let pages = "\(result.pagesRasterised) rasterised · \(result.pagesPreserved) preserved"
             showBanner(
                 "Saved \(outputURL.lastPathComponent) — \(result.ratioPercent)% of original (\(result.formatted)) · \(pages)",

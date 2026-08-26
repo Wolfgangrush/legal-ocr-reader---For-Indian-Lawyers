@@ -3,13 +3,18 @@ import PDFKit
 import AppKit
 import CoreGraphics
 
-/// Orchestrates: render PDF page → engine → return recognized text.
+/// Orchestrates: render PDF page → engine → return recognized text + boxes.
 ///
 /// v0.1.1 change: this service NO LONGER mutates the PDFDocument. Embedding
 /// invisible text via PDFAnnotation freeText looked clean on paper but PDFKit
 /// renders those annotations with an opaque background regardless of clear
 /// color settings — produced black rectangles in v0.1 user testing. Side-panel
 /// OCR text is the clean replacement.
+///
+/// v0.4 change: we also forward the per-line bounding boxes (now returned by
+/// both engines — Vision's `boundingBox`, and Tesseract's TSV-parsed boxes)
+/// so the Save-with-OCR path can embed the text as an invisible Tr=3 layer
+/// in the saved PDF via SearchablePDFBuilder.
 public actor PDFOCRService {
     private let engine: OCREngine
 
@@ -20,10 +25,15 @@ public actor PDFOCRService {
     /// Process every page.
     /// - `progress`: 1-based page number on completion of each page.
     /// - `pageText`: 1-based page number + concatenated recognized text for that page.
+    /// - `pageBoxes`: 1-based page number + per-line RecognizedText boxes for
+    ///   that page. Boxes use the same normalised bottom-left convention as
+    ///   Vision's `boundingBox` (origin at bottom-left of the rendered image,
+    ///   normalised [0,1]). SearchablePDFBuilder consumes these directly.
     public func process(
         pdf: PDFDocument,
         progress: @Sendable @escaping (Int) -> Void,
-        pageText: @Sendable @escaping (Int, String) -> Void
+        pageText: @Sendable @escaping (Int, String) -> Void,
+        pageBoxes: @Sendable @escaping (Int, [RecognizedText]) -> Void
     ) async throws {
         let total = pdf.pageCount
         for i in 0..<total {
@@ -39,6 +49,7 @@ public actor PDFOCRService {
             }
             let text = ordered.map { $0.text }.joined(separator: "\n")
             pageText(i + 1, text)
+            pageBoxes(i + 1, ordered)
             progress(i + 1)
             // v0.3.1: thermal breathing room between pages. On large PDFs (50+
             // pages) the old loop pegged a CPU core continuously, the chassis

@@ -12,6 +12,11 @@ let package = Package(
         .executableTarget(
             name: "OCRReader",
             path: "Sources/OCRReader"
+        ),
+        .testTarget(
+            name: "OCRReaderTests",
+            dependencies: ["OCRReader"],
+            path: "Tests/OCRReaderTests"
         )
     ]
 )

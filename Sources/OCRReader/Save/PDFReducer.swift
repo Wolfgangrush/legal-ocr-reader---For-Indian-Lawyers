@@ -54,24 +54,30 @@ public final class PDFReducer {
         var rasterised = 0
         var preserved = 0
 
+        // autoreleasepool bounds peak memory to one page's bitmap, not the whole
+        // document. The block returns deltas because a closure can't mutate the outer counters.
         for i in 0..<pageCount {
-            guard let page = pdf.page(at: i) else { continue }
+            let (preservedDelta, rasterisedDelta): (Int, Int) = autoreleasepool {
+                guard let page = pdf.page(at: i) else { return (0, 0) }
 
-            if pageHasMeaningfulText(page) {
-                if let copy = page.copy() as? PDFPage {
-                    outDoc.insert(copy, at: outDoc.pageCount)
-                    preserved += 1
-                    continue
+                if pageHasMeaningfulText(page) {
+                    if let copy = page.copy() as? PDFPage {
+                        outDoc.insert(copy, at: outDoc.pageCount)
+                        return (1, 0)
+                    }
                 }
-            }
 
-            if let rasterPage = rasterisedPage(from: page) {
-                outDoc.insert(rasterPage, at: outDoc.pageCount)
-                rasterised += 1
-            } else if let copy = page.copy() as? PDFPage {
-                outDoc.insert(copy, at: outDoc.pageCount)
-                preserved += 1
+                if let rasterPage = rasterisedPage(from: page) {
+                    outDoc.insert(rasterPage, at: outDoc.pageCount)
+                    return (0, 1)
+                } else if let copy = page.copy() as? PDFPage {
+                    outDoc.insert(copy, at: outDoc.pageCount)
+                    return (1, 0)
+                }
+                return (0, 0)
             }
+            preserved += preservedDelta
+            rasterised += rasterisedDelta
         }
 
         guard let outData = outDoc.dataRepresentation() else {
