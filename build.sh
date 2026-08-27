@@ -7,10 +7,15 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$PROJECT_ROOT/build"
 DMG_OUT_DIR="$HOME/Downloads/Dmgs"
+# APP_NAME drives ONLY the Mach-O executable filename inside
+# Contents/MacOS/. The .app directory name is APP_DIR_NAME so it matches
+# CFBundleName/CFBundleDisplayName — keeps the on-disk filename and the
+# Finder-visible name in agreement (Fix #1 in the v0.4.2 release notes).
 APP_NAME="OCRReader"
+APP_DIR_NAME="Multi-Script PDF OCR"
 APP_DISPLAY_NAME="Multi-Script PDF OCR"
 DMG_VOLNAME="Multi-Script PDF OCR"
-VERSION="0.4.1"
+VERSION="0.4.2"
 DMG_NAME="MultiScriptPDF-OCR-v${VERSION}.dmg"
 BUNDLE_ID="net.wolfgangrush.MultiScriptOCR"
 SUPPORT_EMAIL="wolfgangrush@gmail.com"
@@ -24,6 +29,29 @@ echo " ${APP_DISPLAY_NAME} build · v${VERSION}"
 echo " Source : $PROJECT_ROOT"
 echo " Output : $DMG_OUT_DIR/$DMG_NAME"
 echo "──────────────────────────────────────"
+
+# ---- Version-drift guard ---------------------------------------------------
+# The hardcoded VERSION above MUST match the newest "## vX.Y.Z" heading in
+# CHANGELOG.md. This is what prevents the recurrence of the v0.4.0-vs-v0.4.1
+# drift — humans remembering to bump two files is not enough.
+CHANGELOG="$PROJECT_ROOT/CHANGELOG.md"
+if [[ -f "$CHANGELOG" ]]; then
+    CHANGELOG_VERSION="$(grep -m1 -E '^##[[:space:]]+v[0-9]+\.[0-9]+\.[0-9]+' "$CHANGELOG" \
+        | sed -E 's/^##[[:space:]]+v([0-9]+\.[0-9]+\.[0-9]+).*/\1/' || true)"
+    if [[ -z "$CHANGELOG_VERSION" ]]; then
+        echo "❌ Could not find a '## vX.Y.Z' heading in CHANGELOG.md"
+        echo "   Add a release entry before bumping VERSION."
+        exit 1
+    fi
+    if [[ "$CHANGELOG_VERSION" != "$VERSION" ]]; then
+        echo "❌ VERSION drift: build.sh VERSION='$VERSION' but CHANGELOG.md newest heading is 'v${CHANGELOG_VERSION}'."
+        echo "   Bump VERSION in build.sh to match, or update CHANGELOG.md."
+        exit 1
+    fi
+    echo "  ✓ VERSION ($VERSION) matches CHANGELOG.md"
+else
+    echo "  ⚠ CHANGELOG.md not found at $CHANGELOG — skipping version-drift guard"
+fi
 
 mkdir -p "$BUILD_DIR" "$DMG_OUT_DIR"
 
@@ -43,7 +71,10 @@ fi
 
 # ---- 2. Assemble .app bundle ----------------------------------------------
 echo "[2/6] Assembling .app bundle…"
-APP_DIR="$BUILD_DIR/$APP_NAME.app"
+# Bundle directory uses APP_DIR_NAME so it matches CFBundleName and the
+# Finder-visible display name. The Mach-O inside Contents/MacOS keeps its
+# own filename (APP_NAME) — CFBundleExecutable must point at that.
+APP_DIR="$BUILD_DIR/${APP_DIR_NAME}.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Frameworks"
@@ -189,7 +220,7 @@ if command -v create-dmg >/dev/null 2>&1; then
         --volname "$DMG_VOLNAME" \
         --window-size 500 350 \
         --icon-size 100 \
-        --icon "$APP_NAME.app" 130 150 \
+        --icon "${APP_DIR_NAME}.app" 130 150 \
         --app-drop-link 370 150 \
         --no-internet-enable \
         "$DMG_PATH" \

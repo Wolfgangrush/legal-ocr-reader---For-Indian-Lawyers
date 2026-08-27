@@ -101,6 +101,15 @@ struct ContentView: View {
 
             Spacer()
 
+            // Always-visible version chip. Belt-and-suspenders for the window
+            // title: even if a future layout hides the title bar, the user can
+            // still see at a glance which build they are running. Reads from
+            // the bundle, never hardcoded.
+            Text("v\(MultiScriptOCRApp.appVersion)")
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundColor(.secondary)
+                .help("App version, read from CFBundleShortVersionString")
+
             if let name = doc.fileName {
                 Text(name)
                     .lineLimit(1)

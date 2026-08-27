@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.2 — 2026-08-27
+
+- **Bundle filename now matches the visible app name.** The `.app` directory is now built as `Multi-Script PDF OCR.app` so what is on disk agrees with what Finder shows in the title bar and Get Info. Previously the on-disk name was `OCRReader.app` but Finder displayed it as `Multi-Script PDF OCR` (driven by `CFBundleName`), so a user scanning `/Applications` saw two PDF-ish apps with no obvious way to tell which was theirs. `build.sh` now splits the bundle directory name (`APP_DIR_NAME`) from the Mach-O executable name (`APP_NAME`); `CFBundleExecutable` still points at the real binary so the app launches normally. The bundle identifier `net.wolfgangrush.MultiScriptOCR` is unchanged, so existing preferences and Launch Services registration are preserved.
+- **Visible build version.** The main window title now reads `Multi-Script PDF OCR <version>` (e.g. `Multi-Script PDF OCR 0.4.2`), and the toolbar carries a small always-visible `v0.4.2` chip. Both read `CFBundleShortVersionString` from the live bundle at launch via `Bundle.main.infoDictionary` — never hardcoded — so the displayed version can never silently drift from the bundle.
+- **Build-time version-drift guard.** `build.sh` now parses the newest `## vX.Y.Z` heading from `CHANGELOG.md` and refuses to build if it does not match the `VERSION=` line in the script itself. This is the actual prevention for the v0.4.0-vs-v0.4.1 confusion: a human remembering to bump two files was not enough, so now the build script enforces it.
+
 ## v0.4.1 — 2026-08-26
 
 - **True searchable PDF output.** `Save with OCR` now embeds the OCR'd text into the saved PDF as an *invisible* text layer (PDF text rendering mode `Tr 3`) via a new `SearchablePDFBuilder`. After OCR, the saved PDF is searchable by Spotlight, Preview's `⌘F`, `pdftotext`, and any other PDF indexer — the text is in the page content stream but never stroked or filled, so the page renders identically to the source. Closes the v0.3.1 gap where OCR results only lived in the side panel.
