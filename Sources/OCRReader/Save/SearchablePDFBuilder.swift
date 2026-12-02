@@ -17,18 +17,15 @@ import PDFKit
 ///   indexed by Spotlight, Preview's cmd+F, `pdftotext`, etc.) but is never
 ///   stroked or filled.
 ///
-/// Coordinate-mapping trap (the v0.4 regression risk):
-///   Vision returns `boundingBox` as a CGRect normalised in [0,1] with origin
-///   at the bottom-left of the IMAGE we rendered. For a page with rotation 0,
-///   the image's bottom-left == the page's bottom-left, so a normalised rect
-///   maps directly to (x*pageW, y*pageH, w*pageW, h*pageH) in PDF coordinates
-///   (PDF is also bottom-left origin).
-///   For pages with rotation 90/180/270, the renderer in `PDFOCRService` swaps
-///   width and height to render the page upright, and Vision's coordinates are
-///   in that rotated/display frame. To get back to the un-rotated page we have
-///   to swap axes (90/270) or flip both (180). Verified empirically — naive
-///   mapping for rotation=90 places the text in the wrong place so `pdftotext`
-///   can't find it (we observed only "SR" surviving in a sideways page).
+/// Coordinate-mapping design:
+///   Vision (and `TesseractOCREngine.parseTSV`) returns `boundingBox` as a
+///   CGRect normalised in [0,1] with origin at the bottom-left of the IMAGE
+///   rendered by `PDFOCRService.renderPage` (which is already in upright
+///   display orientation). `outCtx.drawPDFPage(cgPage)` likewise draws each
+///   page upright into an unrotated output frame whose `kCGPDFContextMediaBox`
+///   is `(0, 0, displayW, displayH)`. Mapping OCR rects directly into upright
+///   display coordinates aligns the invisible text layer across all rotations
+///   (0/90/180/270), mixed page sizes, and non-zero source mediaBox origins.
 public enum SearchablePDFBuilder {
 
     public struct SearchablePDFError: Error, LocalizedError {
@@ -53,17 +50,34 @@ public enum SearchablePDFBuilder {
         guard let pdfDoc = PDFDocument(url: sourceURL), pdfDoc.pageCount > 0 else {
             throw SearchablePDFError(msg: "Could not open source PDF for searchable build")
         }
-
-        if FileManager.default.fileExists(atPath: outputURL.path) {
-            try? FileManager.default.removeItem(at: outputURL)
+        if pdfDoc.isLocked {
+            throw SearchablePDFError(msg: "Source PDF is encrypted or password-protected")
         }
+
+        // Write to a staging file first so overwriting sourceURL or failing
+        // mid-build never destroys the source or existing destination file.
+        let stagingDir = (try? FileManager.default.url(
+            for: .itemReplacementDirectory,
+            in: .userDomainMask,
+            appropriateFor: outputURL,
+            create: true
+        )) ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("searchable-pdf-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: stagingDir) }
+
+        let stagedURL = stagingDir.appendingPathComponent(outputURL.lastPathComponent)
 
         guard let firstPage = pdfDoc.page(at: 0) else {
             throw SearchablePDFError(msg: "Source PDF has no first page")
         }
-        var defaultBox = firstPage.bounds(for: .mediaBox)
+        let firstDisplaySize = displaySize(
+            for: firstPage.bounds(for: .mediaBox),
+            rotation: firstPage.rotation
+        )
+        var defaultBox = CGRect(origin: .zero, size: firstDisplaySize)
 
-        guard let outCtx = CGContext(outputURL as CFURL, mediaBox: &defaultBox, nil) else {
+        guard let outCtx = CGContext(stagedURL as CFURL, mediaBox: &defaultBox, nil) else {
             throw SearchablePDFError(msg: "Could not create output PDF context")
         }
 
@@ -71,12 +85,18 @@ public enum SearchablePDFBuilder {
             guard let page = pdfDoc.page(at: i) else { continue }
             let mediaBox = page.bounds(for: .mediaBox)
             let rotation = page.rotation
+            let pageDisplaySize = displaySize(for: mediaBox, rotation: rotation)
 
-            outCtx.beginPDFPage(nil)
+            var pageBox = CGRect(origin: .zero, size: pageDisplaySize)
+            let boxData = withUnsafeBytes(of: &pageBox) { Data($0) } as CFData
+            let pageInfo: [CFString: Any] = [kCGPDFContextMediaBox: boxData]
+
+            outCtx.beginPDFPage(pageInfo as CFDictionary)
             defer { outCtx.endPDFPage() }
 
-            // Copy the source page (drawPDFPage honours rotation internally,
-            // so the page is drawn upright into our unrotated output frame).
+            // Copy the source page (drawPDFPage honours rotation internally
+            // and translates the box origin to (0, 0), so the page is drawn
+            // upright into our unrotated display-sized output frame).
             if let cgPage = page.pageRef {
                 outCtx.drawPDFPage(cgPage)
             }
@@ -87,64 +107,45 @@ public enum SearchablePDFBuilder {
             guard !boxes.isEmpty else { continue }
 
             for box in boxes {
-                let pdfRect = mapToPDFPageRect(
+                let pdfRect = mapToDisplayRect(
                     normalizedBottomLeftRect: box.rect,
-                    pageMediaBox: mediaBox,
-                    pageRotation: rotation
+                    displaySize: pageDisplaySize
                 )
                 drawInvisibleText(in: outCtx, text: box.text, at: pdfRect)
             }
         }
         outCtx.closePDF()
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: outputURL.path) {
+            _ = try fm.replaceItemAt(outputURL, withItemAt: stagedURL)
+        } else {
+            try fm.moveItem(at: stagedURL, to: outputURL)
+        }
     }
 
     // MARK: - Coordinate mapping
 
-    /// Vision's `boundingBox` is a CGRect normalised [0,1] with origin at the
-    /// bottom-left of the rendered IMAGE (in *display* orientation).
-    /// PDF page coordinates are bottom-left origin too — so the mapping is the
-    /// identity for an unrotated page. For 90/180/270, the image dimensions
-    /// are swapped, and we have to remap.
-    internal static func mapToPDFPageRect(
+    internal static func displaySize(for mediaBox: CGRect, rotation: Int) -> CGSize {
+        let normalizedRotation = ((rotation % 360) + 360) % 360
+        return (normalizedRotation == 90 || normalizedRotation == 270)
+            ? CGSize(width: mediaBox.height, height: mediaBox.width)
+            : CGSize(width: mediaBox.width, height: mediaBox.height)
+    }
+
+    /// Maps a normalised [0,1] bottom-left OCR rect from the upright rendered
+    /// display image directly into the upright `(0, 0, displayW, displayH)`
+    /// output PDF page frame.
+    internal static func mapToDisplayRect(
         normalizedBottomLeftRect visionRect: CGRect,
-        pageMediaBox: CGRect,
-        pageRotation: Int
+        displaySize: CGSize
     ) -> CGRect {
-        let W = pageMediaBox.width
-        let H = pageMediaBox.height
-        // Image dimensions after rotation correction in PDFOCRService.renderPage.
-        let imageW: CGFloat = (pageRotation == 90 || pageRotation == 270) ? H : W
-        let imageH: CGFloat = (pageRotation == 90 || pageRotation == 270) ? W : H
-
-        // Vision's rect in image (display) pixel space.
-        let imgX = visionRect.origin.x * imageW
-        let imgY = visionRect.origin.y * imageH
-        let imgW = visionRect.width  * imageW
-        let imgH = visionRect.height * imageH
-
-        switch pageRotation {
-        case 0:
-            return CGRect(x: imgX, y: imgY, width: imgW, height: imgH)
-        case 180:
-            return CGRect(
-                x: W - imgX - imgW,
-                y: H - imgY - imgH,
-                width: imgW, height: imgH
-            )
-        case 90:
-            // Image's x-axis → page's y-axis (positive direction).
-            // Image's y-axis → page's x-axis (positive direction).
-            // Image dimensions swap with page dimensions.
-            return CGRect(x: imgY, y: imgX, width: imgH, height: imgW)
-        case 270:
-            return CGRect(
-                x: H - imgY - imgH,
-                y: W - imgX - imgW,
-                width: imgH, height: imgW
-            )
-        default:
-            return CGRect(x: imgX, y: imgY, width: imgW, height: imgH)
-        }
+        CGRect(
+            x: visionRect.origin.x * displaySize.width,
+            y: visionRect.origin.y * displaySize.height,
+            width: visionRect.width * displaySize.width,
+            height: visionRect.height * displaySize.height
+        )
     }
 
     // MARK: - Invisible text drawing

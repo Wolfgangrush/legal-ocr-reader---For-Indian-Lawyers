@@ -22,10 +22,7 @@ import UniformTypeIdentifiers
 public struct TesseractOCREngine: OCREngine {
     public let language: OCRLanguage
 
-    /// Pixel scale used in `PDFOCRService.renderPage`. The TSV boxes come back
-    /// in this scaled pixel space, so we need the same factor here to convert
-    /// back to PDF point space.
-    private static let renderScale: CGFloat = 2.0
+    public var preservesReadingOrder: Bool { true }
 
     public init(language: OCRLanguage) {
         self.language = language
@@ -91,7 +88,7 @@ public struct TesseractOCREngine: OCREngine {
     /// format must be enabled via the `-c` config-variable flag, otherwise the
     /// call silently returns the plain-text default (no bounding boxes), and
     /// SearchablePDFBuilder has no box data to embed.
-    private static func runTesseract(
+    internal static func runTesseract(
         binary: URL,
         inputImage: URL,
         tessdataDir: URL,
@@ -126,10 +123,28 @@ public struct TesseractOCREngine: OCREngine {
         } catch {
             throw OCRError.engineFailure("Failed to launch Tesseract: \(error.localizedDescription)")
         }
-        proc.waitUntilExit()
 
-        let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+        let outBuf = PipeBuffer()
+        let errBuf = PipeBuffer()
+        let ioGroup = DispatchGroup()
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBuf.set(stdout.fileHandleForReading.readDataToEndOfFile())
+            ioGroup.leave()
+        }
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBuf.set(stderr.fileHandleForReading.readDataToEndOfFile())
+            ioGroup.leave()
+        }
+
+        proc.waitUntilExit()
+        ioGroup.wait()
+
+        let outData = outBuf.get()
+        let errData = errBuf.get()
 
         if proc.terminationStatus != 0 {
             let errStr = String(data: errData, encoding: .utf8) ?? "?"
@@ -157,7 +172,7 @@ public struct TesseractOCREngine: OCREngine {
     ///
     /// Coords are top-left origin in rendered image pixels. We convert to
     /// bottom-left normalised [0,1] in image space to match Vision's
-    /// `boundingBox` convention — `SearchablePDFBuilder.mapToPDFPageRect`
+    /// `boundingBox` convention — `SearchablePDFBuilder.mapToDisplayRect`
     /// takes that as input.
     internal static func parseTSV(
         tsv: String,
@@ -241,5 +256,22 @@ public struct TesseractOCREngine: OCREngine {
             ))
         }
         return out
+    }
+}
+
+private final class PipeBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func set(_ newData: Data) {
+        lock.lock()
+        data = newData
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
     }
 }

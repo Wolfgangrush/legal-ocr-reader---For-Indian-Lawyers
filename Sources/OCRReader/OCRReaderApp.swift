@@ -30,17 +30,18 @@ struct MultiScriptOCRApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Open PDF…") { doc.openWithPanel() }
                     .keyboardShortcut("o")
+                    .disabled(doc.isBusy)
                 Button("Close PDF") { doc.closeDocument() }
                     .keyboardShortcut("w")
-                    .disabled(doc.document == nil)
+                    .disabled(doc.document == nil || doc.isBusy)
             }
             CommandGroup(replacing: .saveItem) {
                 Button("Save with OCR…") { doc.saveWithOCR() }
                     .keyboardShortcut("s")
-                    .disabled(doc.document == nil || doc.ocrPages.isEmpty)
+                    .disabled(doc.document == nil || doc.isBusy || doc.ocrPages.isEmpty)
                 Button("Save Reduced…") { doc.saveReduced() }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
-                    .disabled(doc.document == nil)
+                    .disabled(doc.document == nil || doc.isBusy)
             }
             CommandGroup(replacing: .help) {
                 Button("Contact Support…") {

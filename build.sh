@@ -16,7 +16,8 @@ APP_DIR_NAME="Multi-Script PDF OCR"
 APP_DISPLAY_NAME="Multi-Script PDF OCR"
 DMG_VOLNAME="Multi-Script PDF OCR"
 VERSION="0.4.2"
-DMG_NAME="MultiScriptPDF-OCR-v${VERSION}.dmg"
+HOST_ARCH="$(uname -m)"
+DMG_NAME="MultiScriptPDF-OCR-v${VERSION}-${HOST_ARCH}.dmg"
 BUNDLE_ID="net.wolfgangrush.MultiScriptOCR"
 SUPPORT_EMAIL="wolfgangrush@gmail.com"
 
@@ -55,19 +56,18 @@ fi
 
 mkdir -p "$BUILD_DIR" "$DMG_OUT_DIR"
 
-# ---- 1. Swift build (universal release) -----------------------------------
-echo "[1/6] Building Swift package (release, universal)…"
+# ---- 1. Swift build (host-architecture release) ----------------------------
+# Homebrew installs single-architecture Tesseract and dylibs matching the host,
+# so we build the Swift binary for the same architecture to avoid shipping an
+# app whose Swift executable runs on Intel while its bundled Tesseract cannot.
+echo "[1/6] Building Swift package (release, ${HOST_ARCH})…"
 cd "$PROJECT_ROOT"
-swift build --configuration release --arch arm64 --arch x86_64 2>&1 | tail -5
+swift build --configuration release --arch "$HOST_ARCH" 2>&1 | tail -5
 
-EXECUTABLE="$PROJECT_ROOT/.build/apple/Products/Release/$APP_NAME"
-RESOURCE_BUNDLE_DIR="$PROJECT_ROOT/.build/apple/Products/Release"
-if [[ ! -x "$EXECUTABLE" ]]; then
-    BIN_PATH="$(swift build --configuration release --show-bin-path)"
-    EXECUTABLE="$BIN_PATH/$APP_NAME"
-    RESOURCE_BUNDLE_DIR="$BIN_PATH"
-fi
-[[ -x "$EXECUTABLE" ]] || { echo "❌ Built executable not found"; exit 1; }
+BIN_PATH="$(swift build --configuration release --arch "$HOST_ARCH" --show-bin-path)"
+EXECUTABLE="$BIN_PATH/$APP_NAME"
+RESOURCE_BUNDLE_DIR="$BIN_PATH"
+[[ -x "$EXECUTABLE" ]] || { echo "❌ Built executable not found at $EXECUTABLE"; exit 1; }
 
 # ---- 2. Assemble .app bundle ----------------------------------------------
 echo "[2/6] Assembling .app bundle…"
@@ -79,6 +79,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Frameworks"
 mkdir -p "$APP_DIR/Contents/Resources/tessdata"
+mkdir -p "$APP_DIR/Contents/Resources/Licenses"
 
 cp "$EXECUTABLE" "$APP_DIR/Contents/MacOS/$APP_NAME"
 
@@ -171,8 +172,31 @@ for lang in "${LANG_FILES[@]}"; do
     elif [[ -f "$src2" ]]; then
         cp "$src2" "$APP_DIR/Contents/Resources/tessdata/"
     else
-        echo "  ⚠ ${lang}.traineddata not found in either tessdata directory"
+        echo "❌ Missing required traineddata file: ${lang}.traineddata (checked $TESSDATA_SRC and $TESSDATA_CORE)"
+        exit 1
     fi
+done
+
+# Copy third-party license and NOTICE files for Tesseract, tessdata, and all
+# bundled Homebrew dependency formulas into Contents/Resources/Licenses/.
+LICENSES_DIR="$APP_DIR/Contents/Resources/Licenses"
+if [[ -f "$PROJECT_ROOT/LICENSE" ]]; then
+    cp "$PROJECT_ROOT/LICENSE" "$LICENSES_DIR/LICENSE-MultiScriptPDFOCR.txt"
+fi
+LICENSE_FORMULAS=(tesseract tesseract-lang)
+while IFS= read -r dep; do
+    [[ -n "$dep" ]] && LICENSE_FORMULAS+=("$dep")
+done < <(brew deps --installed tesseract 2>/dev/null || true)
+
+for formula in "${LICENSE_FORMULAS[@]}"; do
+    formula_prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+    [[ -n "$formula_prefix" && -d "$formula_prefix" ]] || continue
+    dest_dir="$LICENSES_DIR/$formula"
+    mkdir -p "$dest_dir"
+    while IFS= read -r lic_file; do
+        cp "$lic_file" "$dest_dir/"
+    done < <(find -L "$formula_prefix" -maxdepth 4 -type f \
+        \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'COPYRIGHT*' \) 2>/dev/null)
 done
 
 # Quick sanity check: bundled tesseract reports its languages
@@ -192,22 +216,24 @@ if [[ -n "${DEVELOPER_ID_IDENTITY:-}" ]]; then
     SIGN_IDENTITY="$DEVELOPER_ID_IDENTITY"
     SIGN_FLAGS=(--force --options runtime --timestamp)
 
-    # Sign nested binaries first (dylibs, then tesseract, then the app itself)
+    # Sign nested binaries first (dylibs without entitlements, then tesseract
+    # with entitlements.plist, then the outer .app without --deep).
     find "$APP_DIR/Contents/Frameworks" -name "*.dylib" -exec \
         codesign "${SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" {} \; 2>&1 | tail -3
-    codesign "${SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" \
-        "$APP_DIR/Contents/MacOS/tesseract" 2>&1 | tail -3
-    codesign "${SIGN_FLAGS[@]}" --deep --sign "$SIGN_IDENTITY" \
-        --entitlements "$PROJECT_ROOT/entitlements.plist" \
-        "$APP_DIR" 2>&1 | tail -3
+    codesign "${SIGN_FLAGS[@]}" --entitlements "$PROJECT_ROOT/entitlements.plist" \
+        --sign "$SIGN_IDENTITY" "$APP_DIR/Contents/MacOS/tesseract" 2>&1 | tail -3
+    codesign "${SIGN_FLAGS[@]}" --entitlements "$PROJECT_ROOT/entitlements.plist" \
+        --sign "$SIGN_IDENTITY" "$APP_DIR" 2>&1 | tail -3
 else
-    echo "[4/6] Code-signing (ad-hoc, deep)…"
+    echo "[4/6] Code-signing (ad-hoc)…"
     find "$APP_DIR/Contents/Frameworks" -name "*.dylib" -exec \
         codesign --force --sign - --timestamp=none {} \; 2>/dev/null || true
-    codesign --force --sign - --timestamp=none "$APP_DIR/Contents/MacOS/tesseract" 2>/dev/null || true
-    codesign --force --deep --sign - \
+    codesign --force --sign - --timestamp=none \
         --entitlements "$PROJECT_ROOT/entitlements.plist" \
-        "$APP_DIR" 2>&1 | tail -3 || echo "⚠ Codesign warnings; first launch needs right-click → Open"
+        "$APP_DIR/Contents/MacOS/tesseract" 2>/dev/null || true
+    codesign --force --sign - --timestamp=none \
+        --entitlements "$PROJECT_ROOT/entitlements.plist" \
+        "$APP_DIR" 2>&1 | tail -3 || echo "⚠ Codesign warnings; first launch needs Privacy & Security → Open Anyway"
 fi
 
 # ---- 5. Create DMG --------------------------------------------------------
@@ -274,7 +300,7 @@ echo ""
 if [[ -n "${NOTARIZE_PROFILE:-}" ]]; then
     echo "Notarised + stapled — double-click works, no right-click → Open needed."
 else
-    echo "First launch: right-click → Open (ad-hoc signed)"
+    echo "First launch: System Settings → Privacy & Security → Open Anyway (macOS 15+) or right-click → Open (macOS 13–14) [ad-hoc signed]"
     echo ""
     echo "To produce a notarised release build, set:"
     echo "  DEVELOPER_ID_IDENTITY=\"Developer ID Application: Name (TEAMID)\""

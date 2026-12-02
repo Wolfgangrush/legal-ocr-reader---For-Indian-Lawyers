@@ -22,7 +22,9 @@ public actor PDFOCRService {
         self.engine = engine
     }
 
-    /// Process every page.
+    /// Process every page of the PDF at `sourceURL`.
+    /// Opens a private `PDFDocument` inside this actor so PDFKit rendering
+    /// never races with the live `PDFView`'s `PDFDocument` on the main actor.
     /// - `progress`: 1-based page number on completion of each page.
     /// - `pageText`: 1-based page number + concatenated recognized text for that page.
     /// - `pageBoxes`: 1-based page number + per-line RecognizedText boxes for
@@ -30,23 +32,23 @@ public actor PDFOCRService {
     ///   Vision's `boundingBox` (origin at bottom-left of the rendered image,
     ///   normalised [0,1]). SearchablePDFBuilder consumes these directly.
     public func process(
-        pdf: PDFDocument,
+        sourceURL: URL,
         progress: @Sendable @escaping (Int) -> Void,
         pageText: @Sendable @escaping (Int, String) -> Void,
         pageBoxes: @Sendable @escaping (Int, [RecognizedText]) -> Void
     ) async throws {
+        guard let pdf = PDFDocument(url: sourceURL) else {
+            throw OCRError.engineFailure("Could not open source PDF for OCR")
+        }
+        if pdf.isLocked {
+            throw OCRError.engineFailure("PDF is encrypted or password-protected")
+        }
         let total = pdf.pageCount
         for i in 0..<total {
             try Task.checkCancellation()
             guard let page = pdf.page(at: i) else { continue }
             let boxes = try await ocrPage(page: page)
-            // Sort boxes top-to-bottom, then left-to-right for natural reading order.
-            let ordered = boxes.sorted { (a, b) in
-                if abs(a.rect.origin.y - b.rect.origin.y) > 0.01 {
-                    return a.rect.origin.y > b.rect.origin.y // y is bottom-origin → higher = top
-                }
-                return a.rect.origin.x < b.rect.origin.x
-            }
+            let ordered = engine.preservesReadingOrder ? boxes : Self.sortBoxesForReadingOrder(boxes)
             let text = ordered.map { $0.text }.joined(separator: "\n")
             pageText(i + 1, text)
             pageBoxes(i + 1, ordered)
@@ -58,6 +60,27 @@ public actor PDFOCRService {
             // user input) interleave. Negligible total-time cost: 60ms × 50
             // pages = 3s on a 30-60s OCR run.
             try await Task.sleep(nanoseconds: 60_000_000)
+        }
+    }
+
+    /// Deterministic top-to-bottom, left-to-right reading order sort for engines
+    /// that do not supply block/column reading order. Quantises `y` into fixed
+    /// 0.01 row buckets so the comparison forms a strict weak ordering.
+    internal static func sortBoxesForReadingOrder(_ boxes: [RecognizedText]) -> [RecognizedText] {
+        func rowKey(_ box: RecognizedText) -> (row: Int, x: Double) {
+            let rawY = Double(box.rect.origin.y)
+            let safeY = rawY.isFinite ? min(max(rawY, -1000.0), 1000.0) : 0.0
+            let rawX = Double(box.rect.origin.x)
+            let safeX = rawX.isFinite ? rawX : 0.0
+            return (Int((safeY * 100.0).rounded()), safeX)
+        }
+        return boxes.sorted { a, b in
+            let ka = rowKey(a)
+            let kb = rowKey(b)
+            if ka.row != kb.row {
+                return ka.row > kb.row // y is bottom-origin → higher = top
+            }
+            return ka.x < kb.x
         }
     }
 

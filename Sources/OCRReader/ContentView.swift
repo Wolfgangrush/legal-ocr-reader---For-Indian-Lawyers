@@ -39,6 +39,7 @@ struct ContentView: View {
             Button(action: doc.openWithPanel) {
                 Label("Open", systemImage: "doc")
             }
+            .disabled(doc.isBusy)
 
             Spacer().frame(width: 8)
 
@@ -50,9 +51,10 @@ struct ContentView: View {
             .pickerStyle(.menu)
             .labelsHidden()
             .frame(maxWidth: 240)
+            .disabled(doc.isBusy)
             .help("OCR language. English uses Apple Vision (on-device, fast). Indian languages use bundled Tesseract — fully offline.")
 
-            Button(action: { Task { await doc.runOCR() } }) {
+            Button(action: { doc.startOCR() }) {
                 if doc.isRunningOCR {
                     HStack(spacing: 6) {
                         ProgressView().scaleEffect(0.6).frame(width: 14, height: 14)
@@ -62,7 +64,7 @@ struct ContentView: View {
                     Label("OCR", systemImage: "text.viewfinder")
                 }
             }
-            .disabled(doc.document == nil || doc.isRunningOCR)
+            .disabled(doc.document == nil || doc.isBusy)
 
             Button(action: doc.saveWithOCR) {
                 if doc.isSavingWithOCR {
@@ -74,9 +76,8 @@ struct ContentView: View {
                     Label("Save with OCR", systemImage: "square.and.arrow.down")
                 }
             }
-            .disabled(doc.document == nil || doc.isSavingWithOCR || doc.ocrPages.isEmpty)
-            .keyboardShortcut("s")
-            .help("Save the PDF uncompressed plus a .txt sidecar with the OCR text. Run OCR first.")
+            .disabled(doc.document == nil || doc.isBusy || doc.ocrPages.isEmpty)
+            .help("Save a searchable PDF (invisible OCR text layer) plus a .txt sidecar with the OCR text. Run OCR first.")
 
             Button(action: doc.saveReduced) {
                 if doc.isSavingReduced {
@@ -88,8 +89,7 @@ struct ContentView: View {
                     Label("Save Reduced", systemImage: "arrow.down.circle")
                 }
             }
-            .disabled(doc.document == nil || doc.isSavingReduced)
-            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(doc.document == nil || doc.isBusy)
             .help("Compress the PDF (rasterises scan pages, preserves text pages).")
 
             if !doc.ocrPages.isEmpty {
@@ -122,8 +122,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Close this PDF (⌘W)")
-                .keyboardShortcut("w")
-                .disabled(doc.isRunningOCR || doc.isSavingReduced)
+                .disabled(doc.isBusy)
             }
         }
         .padding(.horizontal, 12)
@@ -187,6 +186,7 @@ struct ContentView: View {
                 .foregroundColor(.secondary)
             Button("Open…") { doc.openWithPanel() }
                 .controlSize(.large)
+                .disabled(doc.isBusy)
         }
     }
 }

@@ -40,6 +40,10 @@ final class DocumentModel: ObservableObject {
 
     @Published var selectedLanguage: OCRLanguage = .english
 
+    private var ocrTask: Task<Void, Never>?
+
+    var isBusy: Bool { isRunningOCR || isSavingWithOCR || isSavingReduced }
+
     var fileName: String? { fileURL?.lastPathComponent }
 
     var ocrAllText: String {
@@ -47,6 +51,7 @@ final class DocumentModel: ObservableObject {
     }
 
     func openWithPanel() {
+        guard !isBusy else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.pdf]
         panel.allowsMultipleSelection = false
@@ -58,8 +63,14 @@ final class DocumentModel: ObservableObject {
     }
 
     func open(url: URL) {
+        ocrTask?.cancel()
+        ocrTask = nil
         guard let pdf = PDFDocument(url: url) else {
             showBanner("Could not open PDF.", level: .error)
+            return
+        }
+        if pdf.isLocked {
+            showBanner("This PDF is password-protected or encrypted and cannot be opened.", level: .error)
             return
         }
         self.document = pdf
@@ -71,7 +82,9 @@ final class DocumentModel: ObservableObject {
     }
 
     func closeDocument() {
-        guard document != nil else { return }
+        guard document != nil, !isBusy else { return }
+        ocrTask?.cancel()
+        ocrTask = nil
         self.document = nil
         self.fileURL = nil
         self.ocrPages = []
@@ -81,8 +94,17 @@ final class DocumentModel: ObservableObject {
         dismissBanner()
     }
 
+    func startOCR() {
+        guard !isBusy, ocrTask == nil else { return }
+        ocrTask = Task {
+            await runOCR()
+            ocrTask = nil
+        }
+    }
+
     func runOCR() async {
-        guard let pdf = document else { return }
+        guard let pdf = document, let srcURL = fileURL else { return }
+        guard !isBusy else { return }
         isRunningOCR = true
         defer {
             isRunningOCR = false
@@ -102,7 +124,7 @@ final class DocumentModel: ObservableObject {
         let service = PDFOCRService(engine: engine)
         do {
             try await service.process(
-                pdf: pdf,
+                sourceURL: srcURL,
                 progress: { [weak self] page in
                     Task { @MainActor in self?.ocrProgressText = "OCR \(page) / \(total)" }
                 },
@@ -128,6 +150,8 @@ final class DocumentModel: ObservableObject {
                 "OCR complete on \(total) page\(total == 1 ? "" : "s") · \(selectedLanguage.displayName)",
                 level: .success
             )
+        } catch is CancellationError {
+            showBanner("OCR cancelled.", level: .info)
         } catch OCRError.cancelled {
             showBanner("OCR cancelled.", level: .info)
         } catch OCRError.toolMissing(let msg) {
@@ -150,7 +174,7 @@ final class DocumentModel: ObservableObject {
     /// is written.
     func saveWithOCR() {
         guard document != nil, let src = fileURL else { return }
-        if isSavingWithOCR { return }
+        if isBusy { return }
         if ocrPages.isEmpty {
             showBanner("Run OCR first, then use Save with OCR.", level: .info)
             return
@@ -165,13 +189,86 @@ final class DocumentModel: ObservableObject {
         let boxesSnapshot = ocrBoxes
         panel.begin { [weak self] resp in
             guard resp == .OK, let outURL = panel.url else { return }
+            let txtURL = outURL.deletingPathExtension().appendingPathExtension("txt")
+            var writeSidecar = true
+            if FileManager.default.fileExists(atPath: txtURL.path) {
+                let alert = NSAlert()
+                alert.messageText = "\"\(txtURL.lastPathComponent)\" already exists."
+                alert.informativeText = "Do you want to replace the existing .txt sidecar file, or save only the PDF?"
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "Replace .txt")
+                alert.addButton(withTitle: "Save PDF Only")
+                alert.addButton(withTitle: "Cancel")
+                switch alert.runModal() {
+                case .alertFirstButtonReturn:
+                    writeSidecar = true
+                case .alertSecondButtonReturn:
+                    writeSidecar = false
+                default:
+                    return
+                }
+            }
             Task { @MainActor [weak self] in
-                await self?.performSaveWithOCR(outputURL: outURL, ocrText: textSnapshot, ocrBoxes: boxesSnapshot, sourceURL: src)
+                await self?.performSaveWithOCR(
+                    outputURL: outURL,
+                    ocrText: textSnapshot,
+                    ocrBoxes: boxesSnapshot,
+                    sourceURL: src,
+                    writeSidecar: writeSidecar
+                )
             }
         }
     }
 
-    private func performSaveWithOCR(outputURL: URL, ocrText: String, ocrBoxes: [[RecognizedText]], sourceURL: URL) async {
+    internal static func writeOCRBundle(
+        sourceURL: URL,
+        outputURL: URL,
+        ocrText: String,
+        ocrBoxes: [[RecognizedText]],
+        writeSidecar: Bool = true
+    ) throws -> Int {
+        let hasBoxes = !ocrBoxes.isEmpty && ocrBoxes.contains(where: { !$0.isEmpty })
+
+        if hasBoxes {
+            // SearchablePDFBuilder stages output in a temporary file and
+            // atomically replaces outputURL, so sourceURL == outputURL is safe
+            // and build errors propagate instead of silently dropping the
+            // invisible text layer.
+            try SearchablePDFBuilder.build(
+                sourceURL: sourceURL,
+                pageBoxes: ocrBoxes,
+                outputURL: outputURL
+            )
+        } else {
+            guard let freshDoc = PDFDocument(url: sourceURL) else {
+                throw OCRError.engineFailure("Could not re-open source PDF")
+            }
+            if freshDoc.isLocked {
+                throw OCRError.engineFailure("Source PDF is encrypted or password-protected")
+            }
+            guard let pdfData = freshDoc.dataRepresentation() else {
+                throw OCRError.engineFailure("Could not serialise PDF")
+            }
+            try pdfData.write(to: outputURL, options: .atomic)
+        }
+
+        if writeSidecar {
+            let txtURL = outputURL.deletingPathExtension().appendingPathExtension("txt")
+            try ocrText.write(to: txtURL, atomically: true, encoding: .utf8)
+        }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: outputURL.path)
+        let size = (attrs[.size] as? Int64) ?? 0
+        return Int(size)
+    }
+
+    private func performSaveWithOCR(
+        outputURL: URL,
+        ocrText: String,
+        ocrBoxes: [[RecognizedText]],
+        sourceURL: URL,
+        writeSidecar: Bool
+    ) async {
         isSavingWithOCR = true
         showBanner("Saving \(outputURL.lastPathComponent)…", level: .info, autoDismiss: false)
         await Task.yield()
@@ -183,50 +280,14 @@ final class DocumentModel: ObservableObject {
             // v0.4: if boxes are available we use SearchablePDFBuilder to embed
             // an invisible (Tr=3) text layer; otherwise we fall back to a clean
             // copy of the source (preserves v0.3.1 behaviour for legacy data).
-            let pdfByteCount: Int = try await Task.detached(priority: .utility) { [outputURL, ocrText, ocrBoxes, sourceURL] in
-                if FileManager.default.fileExists(atPath: outputURL.path) {
-                    try? FileManager.default.removeItem(at: outputURL)
-                }
-
-                let hasBoxes = !ocrBoxes.isEmpty && ocrBoxes.contains(where: { !$0.isEmpty })
-
-                if hasBoxes {
-                    // Build a searchable PDF: copies page content, overlays
-                    // invisible OCR text. Falls back to a clean copy if the
-                    // builder can't open the source (e.g. encrypted).
-                    do {
-                        try SearchablePDFBuilder.build(
-                            sourceURL: sourceURL,
-                            pageBoxes: ocrBoxes,
-                            outputURL: outputURL
-                        )
-                    } catch {
-                        guard let freshDoc = PDFDocument(url: sourceURL),
-                              let pdfData = freshDoc.dataRepresentation() else {
-                            throw OCRError.engineFailure("Searchable build failed: \(error.localizedDescription)")
-                        }
-                        try pdfData.write(to: outputURL)
-                    }
-                } else {
-                    guard let freshDoc = PDFDocument(url: sourceURL) else {
-                        throw OCRError.engineFailure("Could not re-open source PDF")
-                    }
-                    guard let pdfData = freshDoc.dataRepresentation() else {
-                        throw OCRError.engineFailure("Could not serialise PDF")
-                    }
-                    try pdfData.write(to: outputURL)
-                }
-
-                // Paired sidecar — same basename, .txt extension, in the same folder.
-                let txtURL = outputURL.deletingPathExtension().appendingPathExtension("txt")
-                if FileManager.default.fileExists(atPath: txtURL.path) {
-                    try? FileManager.default.removeItem(at: txtURL)
-                }
-                try ocrText.write(to: txtURL, atomically: true, encoding: .utf8)
-
-                let attrs = try FileManager.default.attributesOfItem(atPath: outputURL.path)
-                let size = (attrs[.size] as? Int64) ?? 0
-                return Int(size)
+            let pdfByteCount: Int = try await Task.detached(priority: .utility) { [outputURL, ocrText, ocrBoxes, sourceURL, writeSidecar] in
+                try Self.writeOCRBundle(
+                    sourceURL: sourceURL,
+                    outputURL: outputURL,
+                    ocrText: ocrText,
+                    ocrBoxes: ocrBoxes,
+                    writeSidecar: writeSidecar
+                )
             }.value
 
             let bcf = ByteCountFormatter()
@@ -235,10 +296,17 @@ final class DocumentModel: ObservableObject {
             let pdfSize = bcf.string(fromByteCount: Int64(pdfByteCount))
             let txtSize = bcf.string(fromByteCount: Int64(ocrText.utf8.count))
             let txtName = outputURL.deletingPathExtension().appendingPathExtension("txt").lastPathComponent
-            showBanner(
-                "Saved \(outputURL.lastPathComponent) (\(pdfSize)) + \(txtName) (\(txtSize))",
-                level: .success
-            )
+            if writeSidecar {
+                showBanner(
+                    "Saved \(outputURL.lastPathComponent) (\(pdfSize)) + \(txtName) (\(txtSize))",
+                    level: .success
+                )
+            } else {
+                showBanner(
+                    "Saved \(outputURL.lastPathComponent) (\(pdfSize)) (existing \(txtName) preserved)",
+                    level: .success
+                )
+            }
         } catch {
             showBanner("Save failed: \(error.localizedDescription)", level: .error)
         }
@@ -246,7 +314,7 @@ final class DocumentModel: ObservableObject {
 
     func saveReduced() {
         guard document != nil, let src = fileURL else { return }
-        if isSavingReduced { return }
+        if isBusy { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.nameFieldStringValue = src.deletingPathExtension().lastPathComponent + "-reduced.pdf"

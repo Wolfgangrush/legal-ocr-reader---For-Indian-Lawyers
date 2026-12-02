@@ -160,12 +160,13 @@ final class SearchablePDFBuilderEndToEndTests: XCTestCase {
         )
         XCTAssertTrue(FileManager.default.fileExists(atPath: dst.path))
         // Source was image-only, no overlay was added → still no text.
-        let text = pdftotext(dst) ?? ""
+        try XCTSkipIf(pdftotext(dst) == nil, "pdftotext not installed; skipping")
+        let text = pdftotext(dst)!
         XCTAssertEqual(text.trimmingCharacters(in: .whitespacesAndNewlines), "")
     }
 
     /// Fully populated boxes → overlay text is recoverable. ASCII test via
-    /// pdftotext (works cleanly for ASCII).
+    /// PDFKit and pdftotext (when available).
     func testOverlayTextIsRecoverableASCII() throws {
         let src = try makeScannedPDF(lines: [("Placeholder", 100, 700, 18)])
         let dst = tempDir.appendingPathComponent("overlay.pdf")
@@ -178,9 +179,13 @@ final class SearchablePDFBuilderEndToEndTests: XCTestCase {
         try SearchablePDFBuilder.build(
             sourceURL: src, pageBoxes: boxes, outputURL: dst
         )
-        let text = pdftotext(dst) ?? ""
-        XCTAssertTrue(text.contains("SEARCHABLE_TEXT"),
-                      "Expected overlay text to be extractable; got: \(text)")
+        let pdfText = PDFDocument(url: dst)?.page(at: 0)?.string ?? ""
+        XCTAssertTrue(pdfText.contains("SEARCHABLE_TEXT"),
+                      "Expected overlay text in PDFKit; got: \(pdfText)")
+        if let text = pdftotext(dst) {
+            XCTAssertTrue(text.contains("SEARCHABLE_TEXT"),
+                          "Expected overlay text in pdftotext; got: \(text)")
+        }
     }
 
     /// Devanagari text round-trips byte-for-byte even when the visible font
@@ -220,20 +225,127 @@ final class SearchablePDFBuilderEndToEndTests: XCTestCase {
                       "Devanagari line 2 missing; got: \(recovered)")
     }
 
-    func testMultiplePagesEachGetTheirOwnBoxes() throws {
-        let src = try makeTextPDF(lines: [("p1", 100, 700, 18)])
+    func testMultiplePagesEachGetTheirOwnBoxesAndSizes() throws {
+        let page1 = try makeScannedPDF(lines: [("p1", 50, 300, 16)], pageW: 300, pageH: 400)
+        let page2 = try makeScannedPDF(lines: [("p2", 100, 700, 16)], pageW: 612, pageH: 792)
+        let combinedDoc = PDFDocument()
+        combinedDoc.insert(PDFDocument(url: page1)!.page(at: 0)!, at: 0)
+        combinedDoc.insert(PDFDocument(url: page2)!.page(at: 0)!, at: 1)
+        let src = tempDir.appendingPathComponent("multi-src.pdf")
+        XCTAssertTrue(combinedDoc.write(to: src))
+
         let dst = tempDir.appendingPathComponent("multi.pdf")
-        let boxes: [[RecognizedText]] = [[
-            RecognizedText(rect: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.05),
-                          text: "PAGEONE")
-        ]]
+        let boxes: [[RecognizedText]] = [
+            [RecognizedText(rect: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.05), text: "PAGEONE")],
+            [RecognizedText(rect: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.05), text: "PAGETWO")]
+        ]
         try SearchablePDFBuilder.build(
             sourceURL: src, pageBoxes: boxes, outputURL: dst
         )
-        try XCTSkipIf(pdftotext(dst) == nil, "pdftotext not installed; skipping")
-        let recovered = pdftotext(dst)!
-        XCTAssertTrue(recovered.contains("PAGEONE"))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: dst.path))
+
+        let outDoc = try XCTUnwrap(PDFDocument(url: dst))
+        XCTAssertEqual(outDoc.pageCount, 2)
+        let p0 = try XCTUnwrap(outDoc.page(at: 0))
+        let p1 = try XCTUnwrap(outDoc.page(at: 1))
+        XCTAssertEqual(p0.bounds(for: .mediaBox).size.width, 300, accuracy: 0.5)
+        XCTAssertEqual(p0.bounds(for: .mediaBox).size.height, 400, accuracy: 0.5)
+        XCTAssertEqual(p1.bounds(for: .mediaBox).size.width, 612, accuracy: 0.5)
+        XCTAssertEqual(p1.bounds(for: .mediaBox).size.height, 792, accuracy: 0.5)
+        XCTAssertTrue((p0.string ?? "").contains("PAGEONE"))
+        XCTAssertFalse((p0.string ?? "").contains("PAGETWO"))
+        XCTAssertTrue((p1.string ?? "").contains("PAGETWO"))
+        XCTAssertFalse((p1.string ?? "").contains("PAGEONE"))
+
+        if let recovered = pdftotext(dst) {
+            XCTAssertTrue(recovered.contains("PAGEONE"))
+            XCTAssertTrue(recovered.contains("PAGETWO"))
+        }
+    }
+
+    func testRotatedPagesPreserveDisplayBoundsAndRecoverFullText() throws {
+        let base = try makeScannedPDF(lines: [("Scan", 100, 700, 16)], pageW: 612, pageH: 792)
+        let baseDoc = try XCTUnwrap(PDFDocument(url: base))
+        let rotatedDoc = PDFDocument()
+        for (idx, angle) in [90, 180, 270].enumerated() {
+            let pageCopy = try XCTUnwrap(baseDoc.page(at: 0)?.copy() as? PDFPage)
+            pageCopy.rotation = angle
+            rotatedDoc.insert(pageCopy, at: idx)
+        }
+        let src = tempDir.appendingPathComponent("rotated-src.pdf")
+        XCTAssertTrue(rotatedDoc.write(to: src))
+
+        let dst = tempDir.appendingPathComponent("rotated-out.pdf")
+        let boxes: [[RecognizedText]] = [
+            [RecognizedText(rect: CGRect(x: 0.1, y: 0.85, width: 0.6, height: 0.05), text: "ROTATED_90_TEXT")],
+            [RecognizedText(rect: CGRect(x: 0.1, y: 0.85, width: 0.6, height: 0.05), text: "ROTATED_180_TEXT")],
+            [RecognizedText(rect: CGRect(x: 0.1, y: 0.85, width: 0.6, height: 0.05), text: "ROTATED_270_TEXT")]
+        ]
+        try SearchablePDFBuilder.build(sourceURL: src, pageBoxes: boxes, outputURL: dst)
+
+        let outDoc = try XCTUnwrap(PDFDocument(url: dst))
+        XCTAssertEqual(outDoc.pageCount, 3)
+
+        let p0 = try XCTUnwrap(outDoc.page(at: 0))
+        XCTAssertEqual(p0.bounds(for: .mediaBox).size.width, 792, accuracy: 0.5)
+        XCTAssertEqual(p0.bounds(for: .mediaBox).size.height, 612, accuracy: 0.5)
+        XCTAssertTrue((p0.string ?? "").contains("ROTATED_90_TEXT"))
+
+        let p1 = try XCTUnwrap(outDoc.page(at: 1))
+        XCTAssertEqual(p1.bounds(for: .mediaBox).size.width, 612, accuracy: 0.5)
+        XCTAssertEqual(p1.bounds(for: .mediaBox).size.height, 792, accuracy: 0.5)
+        XCTAssertTrue((p1.string ?? "").contains("ROTATED_180_TEXT"))
+
+        let p2 = try XCTUnwrap(outDoc.page(at: 2))
+        XCTAssertEqual(p2.bounds(for: .mediaBox).size.width, 792, accuracy: 0.5)
+        XCTAssertEqual(p2.bounds(for: .mediaBox).size.height, 612, accuracy: 0.5)
+        XCTAssertTrue((p2.string ?? "").contains("ROTATED_270_TEXT"))
+
+        if let recovered = pdftotext(dst) {
+            XCTAssertTrue(recovered.contains("ROTATED_90_TEXT"))
+            XCTAssertTrue(recovered.contains("ROTATED_180_TEXT"))
+            XCTAssertTrue(recovered.contains("ROTATED_270_TEXT"))
+        }
+    }
+
+    func testNonZeroMediaBoxOriginMapsInsideOutputBounds() throws {
+        var mediaBox = CGRect(x: 100, y: 150, width: 400, height: 500)
+        let src = tempDir.appendingPathComponent("nonzero-origin.pdf")
+        guard let ctx = CGContext(src as CFURL, mediaBox: &mediaBox, nil) else {
+            XCTFail("Could not create PDF context")
+            return
+        }
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(mediaBox)
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        let dst = tempDir.appendingPathComponent("nonzero-out.pdf")
+        let boxes: [[RecognizedText]] = [[
+            RecognizedText(rect: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.05), text: "ORIGIN_OFFSET_OK")
+        ]]
+        try SearchablePDFBuilder.build(sourceURL: src, pageBoxes: boxes, outputURL: dst)
+
+        let outDoc = try XCTUnwrap(PDFDocument(url: dst))
+        let p0 = try XCTUnwrap(outDoc.page(at: 0))
+        let outBounds = p0.bounds(for: .mediaBox)
+        XCTAssertEqual(outBounds.origin.x, 0, accuracy: 0.5)
+        XCTAssertEqual(outBounds.origin.y, 0, accuracy: 0.5)
+        XCTAssertEqual(outBounds.size.width, 400, accuracy: 0.5)
+        XCTAssertEqual(outBounds.size.height, 500, accuracy: 0.5)
+        XCTAssertTrue((p0.string ?? "").contains("ORIGIN_OFFSET_OK"))
+    }
+
+    func testOverwriteSourceURLInPlacePreservesPDFAndAddsOverlay() throws {
+        let url = try makeScannedPDF(lines: [("Scan", 100, 700, 18)])
+        let boxes: [[RecognizedText]] = [[
+            RecognizedText(rect: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.05), text: "IN_PLACE_OK")
+        ]]
+        try SearchablePDFBuilder.build(sourceURL: url, pageBoxes: boxes, outputURL: url)
+
+        let doc = try XCTUnwrap(PDFDocument(url: url))
+        XCTAssertEqual(doc.pageCount, 1)
+        XCTAssertTrue((doc.page(at: 0)?.string ?? "").contains("IN_PLACE_OK"))
     }
 
     func testMissingSourceThrows() {

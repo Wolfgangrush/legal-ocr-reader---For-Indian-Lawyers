@@ -43,6 +43,9 @@ public final class PDFReducer {
     //     surfaces this as a banner instead of silently producing a
     //     larger "reduced" copy.
     public func reduce(pdf: PDFDocument, sourceURL: URL, outputURL: URL) throws -> Result {
+        if pdf.isLocked {
+            throw OCRError.engineFailure("Source PDF is encrypted or password-protected")
+        }
         let inputBytes = (try? FileManager.default.attributesOfItem(atPath: sourceURL.path)[.size] as? Int64) ?? 0
 
         let pageCount = pdf.pageCount
@@ -97,10 +100,7 @@ public final class PDFReducer {
             )
         }
 
-        if FileManager.default.fileExists(atPath: outputURL.path) {
-            try? FileManager.default.removeItem(at: outputURL)
-        }
-        try outData.write(to: outputURL)
+        try outData.write(to: outputURL, options: .atomic)
 
         return Result(
             inputBytes: inputBytes,

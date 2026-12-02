@@ -25,7 +25,12 @@ public enum OCRError: Error, LocalizedError {
 }
 
 public protocol OCREngine: Sendable {
+    var preservesReadingOrder: Bool { get }
     func recognize(cgImage: CGImage) async throws -> [RecognizedText]
+}
+
+public extension OCREngine {
+    var preservesReadingOrder: Bool { false }
 }
 
 /// Languages the user can pick. Order matters — this is the picker order.
